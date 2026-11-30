@@ -16,7 +16,8 @@ Out of 312 miRNAs, 159 achieved acceptable predictive performance on the test se
 |----------|-------------|
 | `ml_pipeline` | **Main ML workspace:** feature selection \ data imputation \ architecture selection \ inference. |
 | `prepare_train_data` | End-to-end preprocessing pipeline for building the final training datasets from bulk and single-cell RNA-seq data. |
-| `scRNA_inference_data_processing` | R scripts for preprocessing scRNA-seq datasets, integrating predictions, visualization, and differential expression analysis. |
+| `prepare_train_data` | Python scripts for preprocessing scRNA-seq datasets|
+| `usage_example.ipynb` | Example of downloading and prediction|
 
 See [`ml_pipeline/README.md`](ml_pipeline/README.md) for environment setup, pipeline order.
 
