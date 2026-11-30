@@ -31,7 +31,7 @@ pip3 install --upgrade mirpredictor
 from mirpredictor import miRPredictor
 import scanpy as sc
 
-mp = miRPredictor(device="cpu")
+mp = miRPredictor(device="cuda") # if available or cpu
 mp.get_mirs()
 mp.get_features()
 mp.get_metrics(["hsa-let-7b-5p"])
