@@ -1,13 +1,3 @@
-"""TabPack trainer for model_selection / final_train (official yandex-research/tabpack).
-
-Requires Python >=3.12 and deps/tabpack uv venv. Creates a temporary TabPack
-dataset (train/val/test=outer concat), trains with online greedy ensemble, and
-returns an artifact with predictions for inner_val + all outer_val cohorts.
-
-Also persists ``inference_bundle.pt`` (ensemble member weights + preprocessor)
-so live ``predict(x)`` works for production / TEST.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -199,6 +189,41 @@ def _ensemble_preds(exp_dir: Path) -> tuple[np.ndarray, np.ndarray, list[int]]:
     return val.astype(np.float64), test.astype(np.float64), ids
 
 
+@contextlib.contextmanager
+def _weighted_training_batches(tabpack_module: Any, sample_weight: np.ndarray | None) -> Iterator[None]:
+    """Per-epoch weighted sampling (with replacement) instead of a uniform permutation.
+
+    Same epoch size as upstream; E[loss] equals the ``sample_weight``-weighted MSE.
+    """
+    if sample_weight is None:
+        yield
+        return
+    import torch
+
+    w_np = np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+    original = tabpack_module.generate_training_batches
+
+    def generate_training_batches(
+        *, train_size: int, batch_size: int, batch_generator, pack_size: int
+    ) -> list:
+        if train_size != len(w_np):
+            raise ValueError(f"sample_weight length {len(w_np)} != train_size {train_size}")
+        w = torch.as_tensor(w_np, dtype=torch.float32, device=batch_generator.device)
+        idx = torch.multinomial(
+            w.expand(pack_size, -1),
+            train_size,
+            replacement=True,
+            generator=batch_generator,
+        )
+        return list(idx.split(batch_size, dim=1))
+
+    tabpack_module.generate_training_batches = generate_training_batches
+    try:
+        yield
+    finally:
+        tabpack_module.generate_training_batches = original
+
+
 def _ensure_tabpack_on_path(root: Path) -> None:
     src = str(root / "src")
     if src not in sys.path:
@@ -376,8 +401,13 @@ def train_tabpack_screen(
     n_models: int | None = None,
     protocol: str | None = None,
     experiment_namespace: str = "mirna_screen",
+    sw_train: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Train TabPack; return artifact with val/outer preds + inference bundle."""
+    """Train TabPack; return artifact with val/outer preds + inference bundle.
+
+    ``sw_train`` (aligned with ``x_train``) enables modality-weighted sampling of
+    training batches, as in TabM / XGB final_train; ``None`` keeps upstream sampling.
+    """
     root = _tabpack_root()
     if not (root / "src" / "project" / "tabpack.py").exists():
         raise FileNotFoundError(f"TabPack repo missing: {root}")
@@ -424,7 +454,8 @@ def train_tabpack_screen(
         lib_experiment.create(exp_dir, config=cfg, parents=True, force=True)
         (exp_dir / "_RUNNING").touch()
         try:
-            report = tabpack.main(cfg, exp_dir)
+            with _weighted_training_batches(tabpack, sw_train):
+                report = tabpack.main(cfg, exp_dir)
         except RuntimeError as exc:
             if "already done" not in str(exc):
                 raise
@@ -475,6 +506,7 @@ def train_tabpack_screen(
                 "outer_keys": list(outer_preds.keys()),
                 "n_features": int(x_train.shape[1]),
                 "has_inference_bundle": True,
+                "weighted_sampling": sw_train is not None,
             },
             indent=2,
         ),

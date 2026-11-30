@@ -95,6 +95,7 @@ def train_tabpack_model(
         experiment_namespace=os.environ.get(
             "TABPACK_EXPERIMENT_NAMESPACE", TABPACK_EXPERIMENT_NAMESPACE
         ),
+        sw_train=bundle.sw_train,
     )
 
 
