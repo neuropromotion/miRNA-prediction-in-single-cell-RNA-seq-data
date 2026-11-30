@@ -25,6 +25,7 @@ data/inference_outputs/**
 **/.ipynb_checkpoints/
 
 # Pipeline artifacts (trained model weights / intermediate outputs)
+pipeline_benchmarking/00_feature_selection/bulk_features_trim/*.sh
 pipeline_benchmarking/02_model_selection/results/**
 pipeline_benchmarking/03_optimizer_selection/results/**
 pipeline_benchmarking/03_optimizer_selection/*.log
