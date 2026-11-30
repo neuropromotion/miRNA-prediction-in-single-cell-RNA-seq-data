@@ -7,8 +7,8 @@ The training dataset combines bulk RNA-seq (TCGA, GTEx) with paired single-cell 
 Out of 312 miRNAs, 159 achieved acceptable predictive performance on the test set (R² > 0.4), with a median R² of 0.82 in scRNA-seq data and 0.77 in bulk test data.
 
 ### Processed datasets and models
-- **Train datasets:** *[link](https://www.kaggle.com/datasets/ismailovaly/mirna-prediction-project)*
-- **Pretrained models:** *[link](https://www.kaggle.com/models/ismailovaly/mirna-prediction-model)*
+- **Train datasets:** *[kaggle](https://www.kaggle.com/datasets/ismailovaly/mirna-prediction-project)*
+- **Pretrained models:** *[huggingface](https://huggingface.co/neuropromotion/miRPredictor)*
 
 ## Repository Structure
 
@@ -19,3 +19,44 @@ Out of 312 miRNAs, 159 achieved acceptable predictive performance on the test se
 | `scRNA_inference_data_processing` | R scripts for preprocessing scRNA-seq datasets, integrating predictions, visualization, and differential expression analysis. |
 
 See [`ml_pipeline/README.md`](ml_pipeline/README.md) for environment setup, pipeline order.
+
+
+```bash
+pip3 install --upgrade mirpredictor
+```
+ 
+```python
+from mirpredictor import miRPredictor
+import scanpy as sc
+
+mp = miRPredictor(device="cpu")
+mp.get_mirs()
+mp.get_features()
+mp.get_metrics(["hsa-let-7b-5p"])
+
+pred_df = mp.predict_csv("counts.csv", groupby='CellType')   # DataFrame: cells × miRNAs and cluster annotation column
+adata = sc.read_h5ad("data.h5ad") 
+adata = mp.predict(adata,                          # AnnData with miRNA columns in .obs
+                  groupby = 'CellType',            # Cluster annotation
+                  embedding_key = 'X_pca_harmony', # Recommended using corrected PCA embeddings for integrated data. UMAP embedings also possible but not recommended
+                  embedding_dims=30)         
+
+de = mp.differential_expression(adata, # de analysis
+                                 groupby="CellType",       
+                                 method="wilcoxon",        
+                                 reference=None,            
+                                 # reference="Malignant cells",   # possible to use reference cluster 
+                                 mirnas=None, # all 
+                                 min_cells=3,
+                                 adjust="fdr_bh",
+                              )
+
+mk = predictor.find_markers(adata,                 # Specific markers 
+                           groupby="CellType") 
+
+# also: adata.obsm['X_mirna'], adata.uns['mirna_prediction']
+```
+
+
+## Results
+<img src="ml_pipeline/data/umap_miRNA.png" alt="Figure 1" width="800">
