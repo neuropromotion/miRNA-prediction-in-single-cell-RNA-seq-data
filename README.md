@@ -59,4 +59,4 @@ mk = predictor.find_markers(adata,                 # Specific markers
 
 
 ## Results
-<img src="ml_pipeline/data/umap_miRNA.png" alt="Figure 1" width="800">
+<img src="ml_pipeline/data/umap_miRNA.png" alt="Figure 1" width="1600">
