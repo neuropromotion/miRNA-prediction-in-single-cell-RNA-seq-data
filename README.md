@@ -1,4 +1,4 @@
-# miRNA-prediction-in-single-cell-RNA-seq-data
+# miRPredictor
 
 End-to-end machine learning pipeline for predicting miRNA expression from single-cell RNA-seq data.
 
