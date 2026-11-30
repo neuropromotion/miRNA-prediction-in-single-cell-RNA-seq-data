@@ -20,6 +20,7 @@ Out of 312 miRNAs, 159 achieved acceptable predictive performance on the test se
 
 See [`ml_pipeline/README.md`](ml_pipeline/README.md) for environment setup, pipeline order.
 
+## USAGE
 
 ```bash
 pip3 install --upgrade mirpredictor
