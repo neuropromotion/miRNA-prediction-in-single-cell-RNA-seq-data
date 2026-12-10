@@ -14,7 +14,10 @@ data/*.h5ad
 # models
 final_train_test_inference/models/*
 data/preds
-  
+
+#figs
+ml_pipeline/final_train_test_inference/inference/figures
+
 # inference I/O (keep README.md tracked)
 data/inference_inputs/**
 !data/inference_inputs/README.md

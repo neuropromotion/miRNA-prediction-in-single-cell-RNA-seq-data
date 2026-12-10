@@ -39,9 +39,14 @@ DEFAULT_KNN_REF_PATH = str(K1_REF_PATH)
 
 _CELLTYPE_CANDIDATES = ("CellType", "celltype", "cell_type", "Celltype", 'clusters')
 _CLUSTER_FALLBACK = ("clusters", "cluster", "leiden", "louvain")
-_PCA_CANDIDATES = ("X_pca_harmony", "X_harmony", "X_pca")
+# Neighbours are searched within one sample, so the uncorrected PCA is the default.
+_PCA_CANDIDATES = ("X_pca",)
+# Clusters must be comparable across samples: auto-clustering prefers an integrated space.
+_INTEGRATED_CANDIDATES = ("X_pca_harmony", "X_harmony", "X_scVI", "X_scanorama", "X_pca")
+AUTO_CLUSTER_KEY = "mirpred_leiden"
+AUTO_CLUSTER_RESOLUTION = 0.2
+_GROUP_SEP = "\x1f"
 _LOW_PANEL_COVERAGE = 0.5
-
 
 try:
     from tqdm.auto import tqdm
@@ -219,6 +224,163 @@ def _auroc(x_a: np.ndarray, x_b: np.ndarray) -> float:
     return float(u) / (len(x_a) * len(x_b))
 
 
+# ---------------------------------------------------------------------------
+# limma (lmFit + eBayes) for pseudobulk differential expression
+# ---------------------------------------------------------------------------
+
+
+def _trigamma_inverse(x: float) -> float:
+    """Solve trigamma(y) = x for y (Newton iteration, as limma::trigammaInverse)."""
+    from scipy.special import polygamma
+
+    if x > 1e7:
+        return 1.0 / np.sqrt(x)
+    if x < 1e-6:
+        return 1.0 / x
+    y = 0.5 + 1.0 / x
+    for _ in range(50):
+        tri = float(polygamma(1, y))
+        dif = tri * (1.0 - tri / x) / float(polygamma(2, y))
+        y += dif
+        if -dif / y < 1e-8:
+            break
+    return y
+
+
+def _fit_f_dist(s2: np.ndarray, df: np.ndarray) -> tuple[float, float]:
+    """Prior (s0², d0) of the sample variances, as limma::squeezeVar chooses it:
+    fitFDist when all positive residual df are equal, else fitFDistUnequalDF1."""
+    s2 = np.where(df > 0, s2, 0.0)
+    dfp = df[df > 0]
+    if len(s2) < 3 or len(dfp) == 0:
+        return float("nan"), 0.0
+    if np.min(dfp) == np.max(dfp):
+        return _fit_f_dist_equal_df(s2, df)
+    return _fit_f_dist_unequal_df(s2, df)
+
+
+def _fit_f_dist_unequal_df(s2: np.ndarray, df: np.ndarray) -> tuple[float, float]:
+    """limma::fitFDistUnequalDF1 (non-robust, no covariate)."""
+    from scipy.optimize import minimize_scalar
+    from scipy.special import digamma, gammaln, polygamma
+
+    x = np.where(np.isfinite(s2), s2, 0.0)
+    w_prior = (np.isfinite(s2) & (df >= 0.01)).astype(float)
+    d1 = np.where(df >= 0.01, df, 1.0) / 2
+    informative = (x > 0) & (w_prior > 0)
+    if informative.sum() < 2:
+        return float("nan"), float("nan")
+    xpos = np.maximum(x, 1e-12 * np.median(x[informative]))
+
+    def logmdigamma(v):
+        return np.log(v) - digamma(v)
+
+    e = np.log(xpos) + logmdigamma(d1)
+    w = w_prior / polygamma(1, d1)
+    emean = float(np.sum(w * e) / np.sum(w))
+    d1x = d1 * xpos
+
+    def minus_twice_loglik(par: float) -> float:
+        d2 = par / (1 - par)
+        d2s20 = d2 * np.exp(emean - logmdigamma(d2))
+        ll = (
+            -(d1 + d2) * np.log1p(d1x / d2s20) - d1 * np.log(d2s20)
+            + gammaln(d1 + d2) - gammaln(d2)
+        )
+        return float(-2 * np.sum(w_prior * ll))
+
+    res = minimize_scalar(minus_twice_loglik, bounds=(0.5, 0.9998), method="bounded",
+                          options={"xatol": 1e-10})
+    d2 = res.x / (1 - res.x)
+    return float(np.exp(emean - logmdigamma(d2))), float(2 * d2)
+
+
+def _fit_f_dist_equal_df(s2: np.ndarray, df: np.ndarray) -> tuple[float, float]:
+    """limma::fitFDist (no covariate)."""
+    from scipy.special import digamma, polygamma
+
+    ok = np.isfinite(s2) & np.isfinite(df) & (df > 1e-15) & (s2 > -1e-15)
+    x = np.maximum(s2[ok], 0.0)
+    d = df[ok]
+    if len(x) == 0:
+        return float("nan"), 0.0
+    m = float(np.median(x))
+    if m == 0:
+        m = 1.0
+    x = np.maximum(x, 1e-5 * m)
+    z = np.log(x)
+    e = z - digamma(d / 2) + np.log(d / 2)
+    emean = float(np.mean(e))
+    if len(x) < 2:
+        return float(np.exp(emean)), 0.0
+    evar = float(np.sum((e - emean) ** 2) / (len(x) - 1) - np.mean(polygamma(1, d / 2)))
+    if evar > 0:
+        d0 = 2.0 * _trigamma_inverse(evar)
+        s0 = float(np.exp(emean + digamma(d0 / 2) - np.log(d0 / 2)))
+    else:
+        d0 = float("inf")
+        s0 = float(np.exp(emean))
+    return s0, d0
+
+
+class _LimmaFit:
+    """Per-miRNA least squares with missing values + empirical Bayes variances.
+
+    ``Y`` is features × observations (NaN = missing for that feature), ``X`` the
+    observations × coefficients design. Features are fitted one by one on their
+    observed rows, like ``limma::lmFit`` with NAs.
+    """
+
+    def __init__(self, Y: np.ndarray, X: np.ndarray):
+        n_feat = Y.shape[0]
+        p = X.shape[1]
+        self.observed = np.isfinite(Y)
+        self.beta = np.full((n_feat, p), np.nan)
+        self.cov = np.full((n_feat, p, p), np.nan)
+        self.proj = np.zeros((n_feat, p, p))
+        self.s2 = np.full(n_feat, np.nan)
+        self.df = np.zeros(n_feat)
+        for j in range(n_feat):
+            m = self.observed[j]
+            Xm, y = X[m], Y[j, m]
+            if len(y) == 0:
+                continue
+            pinv = np.linalg.pinv(Xm)
+            rank = int(np.linalg.matrix_rank(Xm))
+            self.beta[j] = pinv @ y
+            self.cov[j] = pinv @ pinv.T
+            self.proj[j] = pinv @ Xm
+            self.df[j] = len(y) - rank
+            if self.df[j] > 0:
+                resid = y - Xm @ self.beta[j]
+                self.s2[j] = float(resid @ resid) / self.df[j]
+        s0, d0 = _fit_f_dist(self.s2, self.df)
+        if not np.isfinite(s0) or not d0 > 0:
+            s0, d0 = float("nan"), 0.0
+        self.s2_prior, self.df_prior = s0, d0
+        if d0 == 0:
+            self.s2_post = self.s2.copy()
+        elif np.isinf(d0):
+            self.s2_post = np.where(self.df > 0, s0, np.nan)
+        else:
+            self.s2_post = np.where(self.df > 0, (d0 * s0 + self.df * self.s2) / (d0 + self.df), np.nan)
+        df_pooled = float(self.df.sum())
+        self.df_total = np.minimum(self.df + d0, df_pooled)
+
+    def contrast(self, j: int, c: np.ndarray) -> tuple[float, float, float]:
+        """(estimate, moderated t, two-sided p) of ``c @ beta`` for feature ``j``."""
+        from scipy import stats
+
+        if self.df[j] <= 0 or not np.allclose(c @ self.proj[j], c, atol=1e-8):
+            return float("nan"), float("nan"), float("nan")
+        est = float(c @ self.beta[j])
+        se = float(np.sqrt(c @ self.cov[j] @ c * self.s2_post[j]))
+        if not np.isfinite(se) or se <= 0:
+            return est, float("nan"), float("nan")
+        t = est / se
+        return est, t, float(2.0 * stats.t.sf(abs(t), self.df_total[j]))
+
+
 class miRPredictor:
     """End-to-end miRNA prediction from raw scRNA-seq counts (CSV or AnnData)."""
 
@@ -346,7 +508,6 @@ class miRPredictor:
         measured = self._measured_ensg_from_adata(adata, mapping_path=mapping_path)
         gene_mapping = dict(measured.attrs.get("gene_mapping") or {})
         self._report_gene_mapping(gene_mapping, verbose=False)
-
         rows: list[dict] = []
         for mir in targets:
             if feature_set == "minimal":
@@ -394,7 +555,9 @@ class miRPredictor:
                     row["absent_frac"] = absent_frac
                     row["passes_robustness"] = absent_frac <= limit
             rows.append(row)
-        return pd.DataFrame(rows).set_index("mirna", drop=False)
+        out = pd.DataFrame(rows).set_index("mirna", drop=False)
+        out.attrs["gene_mapping"] = gene_mapping
+        return out
 
     @property
     def available_mirnas(self) -> list[str]:
@@ -454,24 +617,28 @@ class miRPredictor:
         show_missing_report=False,
         *,
         groupby: str | None = None,
+        sample_col: str | None = None,
     ) -> pd.DataFrame:
         """Full inference from a raw-counts CSV / parquet / DataFrame.
 
-        ``groupby`` names the cluster / cell-type column that bounds the KNN
-        pseudobulk neighbourhoods (same meaning as in ``predict``);
-        ``celltype_col`` is kept as a back-compat alias. ``None`` = auto-detect.
+        ``groupby`` / ``sample_col`` name the cluster and sample columns that bound
+        the KNN pseudobulk neighbourhoods (same meaning as in ``predict``);
+        ``celltype_col`` is kept as a back-compat alias of ``groupby``. Without a
+        cluster column, cells are clustered (Leiden) and the labels are returned in
+        ``attrs['clusters']``.
         """
         if groupby is not None and celltype_col is not None and groupby != celltype_col:
             raise ValueError(
                 f"groupby={groupby!r} and celltype_col={celltype_col!r} disagree; pass one."
             )
         raw = self._load_raw_input(data)
-        expression, celltypes = self._split_expression_and_celltype(
-            raw, celltype_col=groupby or celltype_col
+        expression, celltypes, samples = self._split_expression_and_celltype(
+            raw, celltype_col=groupby or celltype_col, sample_col=sample_col,
+            n_hvg=n_hvg, n_pca=n_pca,
         )
-        return self._run_full_inference(
+        pred = self._run_full_inference(
             expression=expression,
-            celltypes=celltypes,
+            celltypes=self._neighbourhood_groups(celltypes, samples),
             mirnas=mirnas,
             mapping_path=mapping_path,
             knn_ref_path=knn_ref_path,
@@ -481,6 +648,10 @@ class miRPredictor:
             pca_coords=None,
             show_missing_report=show_missing_report,
         )
+        pred.attrs["clusters"] = celltypes
+        if samples is not None:
+            pred.attrs["samples"] = samples
+        return pred
 
     def predict(
         self,
@@ -493,6 +664,7 @@ class miRPredictor:
         inplace: bool = False,
         *,
         groupby: str | None = None,
+        sample_col: str | None = None,
         embedding_key: str | bool | None = None,
         embedding_dims: int | None = None,
         n_hvg: int = 2000,
@@ -503,35 +675,46 @@ class miRPredictor:
         Adds one ``obs`` column per successfully predicted miRNA (log2 scale).
         Also writes ``obsm['X_mirna']`` (cells × predicted miRNAs) and
         ``uns['mirna_prediction']`` metadata (predicted / skipped lists, and the
-        ``groupby`` / ``embedding_key`` actually used).
+        ``groupby`` / ``sample_col`` / ``embedding_key`` actually used).
+
+        KNN pseudobulks (cohorts K2–K10) are built **within one sample and one
+        cluster**: a cell's neighbours never come from another sample. Cells of a
+        sample × cluster group smaller than K get NaN for that cohort's miRNAs
+        (a summary is printed).
 
         Parameters
         ----------
         groupby
-            ``adata.obs`` column whose labels bound the KNN pseudobulk
-            neighbourhoods (cohorts K2–K10). ``None`` = auto-detect a cell-type
-            column, then a cluster column.
+            ``adata.obs`` cluster / cell-type column. ``None`` = auto-detect a
+            cell-type column, then a cluster column; if none exists, cells are
+            clustered with Leiden (resolution 0.2) on an integrated embedding
+            (``X_pca_harmony`` …, else ``X_pca``, else a PCA computed from counts)
+            and the labels are stored in ``obs['mirpred_leiden']``.
+        sample_col
+            ``adata.obs`` column with sample / donor IDs. ``None`` = all cells
+            form one sample.
         embedding_key
-            ``adata.obsm`` key used to find KNN neighbours (e.g. ``"X_pca"``,
-            ``"X_pca_harmony"``, ``"X_scanorama"``, ``"X_umap"``). ``None`` =
-            auto-detect ``X_pca_harmony`` then ``X_pca``. ``False`` = ignore
-            ``obsm`` and compute HVG + PCA per cluster from raw counts
-            (``n_hvg`` / ``n_pca``).
+            ``adata.obsm`` key used to find KNN neighbours inside each sample ×
+            cluster group. ``None`` = ``X_pca`` if present, else HVG + PCA is
+            computed per group from raw counts (``n_hvg`` / ``n_pca``).
+            ``False`` = always compute per group.
         embedding_dims
             Use only the first ``embedding_dims`` columns of the embedding.
         n_hvg, n_pca
-            Only used when neighbours are computed from counts
-            (``embedding_key=False``).
+            Used when the embedding is computed from counts.
         """
         expression, celltypes, pca_coords = self._extract_from_adata(
             adata,
             groupby=groupby,
             embedding_key=embedding_key,
             embedding_dims=embedding_dims,
+            n_hvg=n_hvg,
+            n_pca=n_pca,
         )
+        samples = self._resolve_samples(adata.obs, sample_col)
         pred = self._run_full_inference(
             expression=expression,
-            celltypes=celltypes,
+            celltypes=self._neighbourhood_groups(celltypes, samples),
             mirnas=mirnas,
             mapping_path=mapping_path,
             knn_ref_path=knn_ref_path,
@@ -542,65 +725,198 @@ class miRPredictor:
             show_missing_report=show_missing_report,
         )
         out = self._attach_predictions_to_adata(adata, pred, inplace=inplace)
-        out.uns["mirna_prediction"]["groupby"] = str(celltypes.name)
-        out.uns["mirna_prediction"]["embedding_key"] = (
+        self._record_prediction_layout(out, celltypes, sample_col, pca_coords)
+        return out
+
+    def delete_preds(self, adata, *, keep_clusters: bool = False, inplace: bool = True):
+        """Remove everything ``predict()`` wrote to ``adata``.
+
+        Drops ``obs`` columns of predicted miRNAs (those listed in
+        ``uns['mirna_prediction']`` plus any column named like an eligible miRNA),
+        ``obsm['X_mirna']``, ``uns['mirna_prediction']`` and ``uns['X_mirna_names']``.
+        The auto-clustering column ``obs['mirpred_leiden']`` is removed too unless
+        ``keep_clusters=True``. Returns the cleaned AnnData (the same object when
+        ``inplace=True``).
+        """
+        out = adata if inplace else adata.copy()
+        meta = out.uns.get("mirna_prediction") or {}
+        listed = []
+        for key in ("columns", "predicted_mirnas"):
+            if meta.get(key) is not None:
+                listed += [str(c) for c in np.asarray(meta[key]).ravel().tolist()]
+        mir_cols = set(listed) | set(self.get_mirs())
+        drop = [c for c in out.obs.columns if c in mir_cols]
+        if not keep_clusters and AUTO_CLUSTER_KEY in out.obs.columns:
+            drop.append(AUTO_CLUSTER_KEY)
+        if drop:
+            out.obs = out.obs.drop(columns=drop)
+        removed = [f"{len(drop)} obs column(s)"]
+        if "X_mirna" in out.obsm:
+            del out.obsm["X_mirna"]
+            removed.append("obsm['X_mirna']")
+        for key in ("mirna_prediction", "X_mirna_names"):
+            if key in out.uns:
+                del out.uns[key]
+                removed.append(f"uns[{key!r}]")
+        print("Removed prediction traces: " + ", ".join(removed))
+        return out
+
+    def _record_prediction_layout(self, out, celltypes: pd.Series, sample_col, pca_coords) -> None:
+        """Store groupby / sample_col / embedding in ``uns`` (and auto clusters in ``obs``)."""
+        meta = out.uns["mirna_prediction"]
+        meta["groupby"] = str(celltypes.name)
+        if sample_col is not None:
+            meta["sample_col"] = str(sample_col)
+        meta["embedding_key"] = (
             str(pca_coords.attrs.get("obsm_key")) if pca_coords is not None else "computed_pca"
         )
-        return out
+        if celltypes.name == AUTO_CLUSTER_KEY:
+            labels = celltypes.reindex(out.obs_names.astype(str))
+            out.obs[AUTO_CLUSTER_KEY] = pd.Categorical(labels.to_numpy())
+            meta["auto_cluster"] = {
+                "resolution": AUTO_CLUSTER_RESOLUTION,
+                "embedding": str(celltypes.attrs.get("embedding", "")),
+            }
+
+    @staticmethod
+    def _resolve_samples(obs: pd.DataFrame, sample_col: str | None) -> pd.Series | None:
+        if sample_col is None:
+            return None
+        if sample_col not in obs.columns:
+            raise KeyError(
+                f"sample_col {sample_col!r} not in obs. Available columns: {list(obs.columns)}"
+            )
+        s = obs[sample_col].copy()
+        s.index = s.index.astype(str)
+        n_na = int(s.isna().sum())
+        if n_na:
+            warnings.warn(
+                f"{n_na} cells have no {sample_col!r} label; they get no pseudobulk prediction.",
+                UserWarning,
+                stacklevel=3,
+            )
+        s = s.astype(object).where(s.notna(), None)
+        s = s.map(lambda v: None if v is None else str(v))
+        s.name = sample_col
+        return s
+
+    @staticmethod
+    def _neighbourhood_groups(celltypes: pd.Series, samples: pd.Series | None) -> pd.Series:
+        """Labels that bound the KNN pseudobulk search: cluster, or sample × cluster."""
+        if samples is None:
+            return celltypes
+        s = samples.reindex(celltypes.index)
+        ok = celltypes.notna() & s.notna()
+        groups = pd.Series(np.nan, index=celltypes.index, dtype=object, name=celltypes.name)
+        groups[ok] = s[ok].astype(str) + _GROUP_SEP + celltypes[ok].astype(str)
+        return groups
+
+    @staticmethod
+    def _report_small_groups(groups: pd.Series, cohorts: list[str]) -> None:
+        """Print which neighbourhood groups are too small for each pseudobulk K."""
+        sizes = groups.dropna().value_counts()
+        ks = sorted(int(c[1:]) for c in cohorts if c != "K1")
+        for k in ks:
+            small = sizes[sizes < k]
+            if small.empty:
+                continue
+            names = [str(g).replace(_GROUP_SEP, " / ") for g in small.index[:5]]
+            more = f", … +{len(small) - 5}" if len(small) > 5 else ""
+            print(
+                f"K{k}: {len(small)} group(s) with < {k} cells ({int(small.sum())} cells) get "
+                f"no K{k} predictions: {', '.join(names)}{more}"
+            )
 
     def differential_expression(
         self,
         adata,
-        groupby: str,
+        groupby: str | None = None,
         *,
         mirnas: list[str] | None = None,
         groups: list[str] | None = None,
         reference: str | None = None,
         sample_col: str | None = None,
+        condition_col: str | None = None,
+        condition_reference: str | None = None,
+        min_cells: int = 10,
+        min_samples: int = 2,
         method: str = "wilcoxon",
-        min_cells: int = 3,
-        min_samples: int = 3,
         adjust: str = "fdr_bh",
     ) -> pd.DataFrame:
-        """Differential expression of **predicted** miRNAs between groups of cells.
+        """Differential expression of **predicted** miRNAs on sample-level pseudobulks.
 
-        Uses the predictions written by ``predict()`` (log2(CPM+1)). By default each
-        group in ``adata.obs[groupby]`` is compared with all other cells; with
-        ``reference=<group>``, every other group is compared with that reference.
+        Each sample × cluster contributes one value per miRNA: ``log2(mean CPM + 1)``
+        of its cells' predictions (``CPM = 2**prediction - 1``), if it has at least
+        ``min_cells`` predicted cells. These values are compared with limma
+        (least squares + empirical Bayes moderated t; results match R ``limma``).
 
-        Effect sizes (always computed on cells):
+        ``groupby`` / ``sample_col`` default to the columns used by ``predict()``.
 
-        - ``log2fc`` — log2 ratio of mean **linear** CPM,
-          ``log2((mean CPM_group + 1) / (mean CPM_reference + 1))``, where
-          ``CPM = 2**prediction - 1``.
-        - ``auroc`` — probability that a random cell of the group has a higher
-          prediction than a random reference cell (0.5 = no difference,
-          1 = perfect separation, 0 = perfectly lower).
+        Two kinds of comparison:
 
-        P-values:
+        - **Clusters** (``condition_col=None``): design ``~ 0 + cluster + sample``,
+          so every comparison is within samples. Each cluster is compared with the
+          average of the other clusters, or with ``reference``. ``groups`` restricts
+          the clusters used.
+        - **Conditions within each cluster** (``condition_col=<obs column>``, a
+          sample-level label such as disease / control): per cluster, design
+          ``~ 0 + condition`` over that cluster's samples. Each condition is compared
+          with ``condition_reference``; without it, two conditions are compared as
+          second vs first (sorted), more than two as each vs the average of the rest.
 
-        - ``sample_col=None`` — Mann–Whitney U (``method="wilcoxon"``) or Welch
-          t-test (``method="t-test"``) with **cells** as observations. Cells are not
-          independent (shared donors, shared KNN pseudobulk neighbours), so these
-          p-values are near zero for almost any difference in large datasets. Use
-          them for ranking only; rely on ``log2fc`` and ``auroc`` for effect size.
-        - ``sample_col="<obs column>"`` — **samples** (donors) are the observations:
-          each sample contributes log2(mean CPM + 1) per side. If at least
-          ``min_samples`` samples contain cells of both sides, a paired test is used
-          (Wilcoxon signed-rank or paired t-test); otherwise samples are compared
-          unpaired (Mann–Whitney or Welch t-test). This is the appropriate p-value
-          for condition comparisons across donors.
+        ``log2fc`` is the limma estimate (difference of ``log2(mean CPM + 1)``);
+        ``pval_adj`` is Benjamini–Hochberg across miRNAs within each comparison.
+        Comparisons with fewer than ``min_samples`` pseudobulks on a side are dropped.
 
-        ``pval_adj`` is Benjamini–Hochberg across miRNAs **within each comparison**
-        (one family per ``group`` vs ``reference``), as in Scanpy.
-
-        ``groups`` restricts the analysis to these labels; in the default
-        one-vs-rest mode "rest" then means the other selected groups only.
-
-        Returns one row per (miRNA, comparison), sorted by group, then ``pval_adj``,
-        then ``auroc``.
+        Without ``sample_col`` (a single sample) limma is not possible: cells are
+        compared directly (``method`` = ``"wilcoxon"`` or ``"t-test"``) with a
+        warning; those p-values only rank miRNAs.
         """
+        groupby, sample_col = self._prediction_layout(adata, groupby, sample_col)
         expr, labels, uniq = self._labelled_predictions(adata, groupby, mirnas, groups)
+        if condition_col is not None:
+            if sample_col is None:
+                raise ValueError("condition_col needs sample_col: conditions are compared across samples.")
+            return self._limma_conditions(
+                adata, expr, labels, uniq, sample_col, condition_col, condition_reference,
+                min_cells=min_cells, min_samples=min_samples, adjust=adjust,
+            )
+        pb = None
+        if sample_col is not None:
+            pb = self._pseudobulk_predictions(adata, expr, labels, sample_col, min_cells)
+        if pb is None or pb.index.get_level_values("sample").nunique() < 2:
+            warnings.warn(
+                "Fewer than two samples: limma on pseudobulks is not possible, comparing cells "
+                "instead. These p-values treat cells as independent and only rank miRNAs.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return self._cell_level_de(
+                expr, labels, uniq, reference=reference, method=method,
+                min_cells=min_cells, adjust=adjust,
+            )
+        if reference is not None and str(reference) not in uniq:
+            raise ValueError(f"reference {reference!r} not in groups: {uniq}")
+        comparisons = [
+            (g, None if reference is None else str(reference))
+            for g in uniq if g != reference
+        ]
+        out = self._limma_cluster_table(pb, comparisons, min_samples=min_samples)
+        return self._adjust_and_sort(out, ["group", "reference"], adjust, ["group", "pval_adj"])
+
+    def _cell_level_de(
+        self,
+        expr: pd.DataFrame,
+        labels: pd.Series,
+        uniq: list[str],
+        *,
+        reference: str | None,
+        method: str,
+        min_cells: int,
+        adjust: str,
+    ) -> pd.DataFrame:
+        """Cells as observations (single-sample fallback): Mann–Whitney or Welch t-test,
+        plus ``auroc`` = P(group cell > reference cell)."""
         if reference is not None:
             reference = str(reference)
             if reference not in uniq:
@@ -612,14 +928,6 @@ class miRPredictor:
         use_ttest = method.startswith("t")
         if adjust not in ("fdr_bh", "none"):
             raise ValueError("adjust must be 'fdr_bh' or 'none'")
-
-        samples = None
-        if sample_col is not None:
-            if sample_col not in adata.obs.columns:
-                raise KeyError(f"sample_col {sample_col!r} not in adata.obs")
-            s = adata.obs[sample_col].copy()
-            s.index = s.index.astype(str)
-            samples = s.reindex(expr.index).astype(str).to_numpy()
 
         lab = labels.to_numpy()
         comparisons: list[tuple[str, str, np.ndarray, np.ndarray]] = []
@@ -660,21 +968,11 @@ class miRPredictor:
                     "n_cells_reference": len(x_r),
                 }
 
-                if samples is None:
-                    if use_ttest:
-                        _, pval = stats.ttest_ind(x_g, x_r, equal_var=False)
-                    else:
-                        _, pval = stats.mannwhitneyu(x_g, x_r, alternative="two-sided")
-                    row["test_level"] = "cell"
+                if use_ttest:
+                    _, pval = stats.ttest_ind(x_g, x_r, equal_var=False)
                 else:
-                    pval, design, n_s = self._sample_level_pval(
-                        y, sel_g, sel_r, samples,
-                        use_ttest=use_ttest,
-                        min_cells=min_cells,
-                        min_samples=min_samples,
-                    )
-                    row["test_level"] = f"sample_{design}"
-                    row["n_samples"] = n_s
+                    _, pval = stats.mannwhitneyu(x_g, x_r, alternative="two-sided")
+                row["test_level"] = "cell"
                 row["pval"] = float(pval) if np.isfinite(pval) else np.nan
                 rows.append(row)
 
@@ -683,8 +981,6 @@ class miRPredictor:
             "mean_cpm_group", "mean_cpm_reference", "pval", "pval_adj",
             "n_cells_group", "n_cells_reference", "test_level",
         ]
-        if samples is not None:
-            columns.append("n_samples")
         if not rows:
             return pd.DataFrame(columns=columns)
 
@@ -706,17 +1002,124 @@ class miRPredictor:
     def find_markers(
         self,
         adata,
-        groupby: str,
+        groupby: str | None = None,
         *,
         group: str | list[str] | None = None,
         mirnas: list[str] | None = None,
+        sample_col: str | None = None,
         min_log2fc: float = 0.25,
+        max_pval_adj: float = 0.05,
         min_auroc: float = 0.7,
-        min_cells: int = 3,
+        min_cells: int = 10,
+        min_samples: int = 2,
         only_markers: bool = True,
         top_n: int | None = None,
     ) -> pd.DataFrame:
-        """Find miRNAs **specific** to a group of cells (not just above average).
+        """Find miRNAs **specific** to a cluster, on sample-level pseudobulks with limma.
+
+        Pseudobulks and design are those of ``differential_expression`` (one value
+        per sample × cluster, ``~ 0 + cluster + sample``). For each target cluster
+        and miRNA:
+
+        - ``log2fc_vs_rest`` / ``pval_adj_vs_rest`` — cluster vs the average of the
+          other clusters.
+        - ``next_group`` — the other cluster with the highest mean predicted CPM;
+          ``log2fc_vs_next`` / ``pval_adj_vs_next`` — cluster vs that runner-up, i.e.
+          the smallest margin over **every** other cluster.
+
+        ``is_marker`` requires ``log2fc_vs_next >= min_log2fc``, both adjusted
+        p-values ``<= max_pval_adj`` and ``log2fc_vs_rest > 0``. BH runs across miRNAs
+        per cluster, separately for the two contrasts.
+
+        Without ``sample_col`` (a single sample) the cell-level rule is used instead
+        (``log2fc_vs_next >= min_log2fc`` and both AUROCs ``>= min_auroc``), with a
+        warning.
+
+        ``only_markers`` returns only ``is_marker`` rows; ``top_n`` keeps at most that
+        many miRNAs per cluster.
+        """
+        groupby, sample_col = self._prediction_layout(adata, groupby, sample_col)
+        expr, labels, uniq = self._labelled_predictions(adata, groupby, mirnas, None)
+        pb = None
+        if sample_col is not None:
+            pb = self._pseudobulk_predictions(adata, expr, labels, sample_col, min_cells)
+        if pb is None or pb.index.get_level_values("sample").nunique() < 2:
+            warnings.warn(
+                "Fewer than two samples: markers are scored on cells (AUROC) instead of "
+                "pseudobulk limma.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return self._cell_level_markers(
+                expr, labels, uniq, groupby=groupby, group=group, min_log2fc=min_log2fc,
+                min_auroc=min_auroc, min_cells=min_cells, only_markers=only_markers,
+                top_n=top_n,
+            )
+
+        present = sorted(pb.index.get_level_values("group").unique(), key=str)
+        if len(present) < 2:
+            raise ValueError(f"Need at least two clusters with pseudobulks in {groupby!r}.")
+        targets = present if group is None else [str(g) for g in np.atleast_1d(group)]
+        missing = [g for g in targets if g not in present]
+        if missing:
+            raise ValueError(
+                f"group(s) {missing} have no pseudobulk with >= {min_cells} cells; "
+                f"available: {present}"
+            )
+
+        rest = self._limma_cluster_table(pb, [(g, None) for g in targets], min_samples=min_samples)
+        nxt = self._limma_cluster_table(pb, [(g, "_next_") for g in targets], min_samples=min_samples)
+        columns = [
+            "group", "mirna", "rank", "is_marker", "log2fc_vs_next", "pval_adj_vs_next",
+            "log2fc_vs_rest", "pval_adj_vs_rest", "next_group", "mean_cpm_group",
+            "mean_cpm_next", "pval_vs_next", "pval_vs_rest", "n_samples_group", "test_level",
+        ]
+        if rest.empty or nxt.empty:
+            return pd.DataFrame(columns=columns)
+        for tab in (rest, nxt):
+            tab["pval_adj"] = np.nan
+            for _, idx in tab.groupby("group").groups.items():
+                tab.loc[idx, "pval_adj"] = _benjamini_hochberg(tab.loc[idx, "pval"].to_numpy())
+        rest = rest.rename(columns={"log2fc": "log2fc_vs_rest", "pval": "pval_vs_rest",
+                                    "pval_adj": "pval_adj_vs_rest"})
+        nxt = nxt.rename(columns={"log2fc": "log2fc_vs_next", "pval": "pval_vs_next",
+                                  "pval_adj": "pval_adj_vs_next", "reference": "next_group",
+                                  "mean_cpm_reference": "mean_cpm_next"})
+        out = nxt[["group", "mirna", "log2fc_vs_next", "pval_vs_next", "pval_adj_vs_next",
+                   "next_group", "mean_cpm_group", "mean_cpm_next", "n_samples_group",
+                   "test_level"]].merge(
+            rest[["group", "mirna", "log2fc_vs_rest", "pval_vs_rest", "pval_adj_vs_rest"]],
+            on=["group", "mirna"],
+        )
+        out["is_marker"] = (
+            (out["log2fc_vs_next"] >= min_log2fc)
+            & (out["pval_adj_vs_next"] <= max_pval_adj)
+            & (out["pval_adj_vs_rest"] <= max_pval_adj)
+            & (out["log2fc_vs_rest"] > 0)
+        )
+        if only_markers:
+            out = out.loc[out["is_marker"]]
+        out = out.sort_values(["group", "log2fc_vs_next"], ascending=[True, False], kind="mergesort")
+        out["rank"] = out.groupby("group").cumcount() + 1
+        if top_n is not None:
+            out = out.loc[out["rank"] <= top_n]
+        return out[columns].reset_index(drop=True)
+
+    def _cell_level_markers(
+        self,
+        expr: pd.DataFrame,
+        labels: pd.Series,
+        uniq: list[str],
+        *,
+        groupby: str,
+        group: str | list[str] | None,
+        min_log2fc: float,
+        min_auroc: float,
+        min_cells: int,
+        only_markers: bool,
+        top_n: int | None,
+    ) -> pd.DataFrame:
+        """Single-sample fallback: miRNAs **specific** to a group of cells, by effect size.
 
         For each target group and miRNA:
 
@@ -729,20 +1132,9 @@ class miRPredictor:
           at least this much higher than in **every** other group.
 
         ``is_marker`` requires ``log2fc_vs_next >= min_log2fc`` and both AUROCs
-        ``>= min_auroc``. Fold changes use linear CPM (see
-        ``differential_expression``). No p-values: cells are not independent
-        observations, so specificity is judged by effect size.
-
-        Parameters
-        ----------
-        group
-            Target group(s); ``None`` = every group in ``groupby``.
-        only_markers
-            Return only rows with ``is_marker``; ``False`` returns all scored pairs.
-        top_n
-            Keep at most this many miRNAs per group (after filtering).
+        ``>= min_auroc``. Fold changes use linear CPM; no p-values, since cells are
+        not independent observations.
         """
-        expr, labels, uniq = self._labelled_predictions(adata, groupby, mirnas, None)
         lab = labels.to_numpy()
         sizes = {g: int((lab == g).sum()) for g in uniq}
         usable = [g for g in uniq if sizes[g] >= min_cells]
@@ -874,51 +1266,214 @@ class miRPredictor:
         return expr, labels, uniq
 
     @staticmethod
-    def _sample_level_pval(
-        y: np.ndarray,
-        sel_g: np.ndarray,
-        sel_r: np.ndarray,
-        samples: np.ndarray,
+    def _prediction_layout(adata, groupby: str | None, sample_col: str | None):
+        """Fill ``groupby`` / ``sample_col`` from ``uns['mirna_prediction']`` when not given."""
+        uns = getattr(adata, "uns", None) or {}
+        meta = uns.get("mirna_prediction") or {}
+        if groupby is None:
+            if not meta.get("groupby"):
+                raise ValueError("groupby not given and not recorded by predict().")
+            groupby = str(meta["groupby"])
+        if sample_col is None and meta.get("sample_col"):
+            sample_col = str(meta["sample_col"])
+        return groupby, sample_col
+
+    def _pseudobulk_predictions(
+        self, adata, expr: pd.DataFrame, labels: pd.Series, sample_col: str, min_cells: int
+    ) -> pd.DataFrame:
+        """(sample, group) × miRNA ``log2(mean CPM + 1)``; NaN below ``min_cells`` predicted cells."""
+        samples = self._resolve_samples(adata.obs, sample_col).reindex(expr.index)
+        keep = samples.notna().to_numpy()
+        cpm = pd.DataFrame(
+            _log2cpm1_to_cpm(expr.to_numpy(dtype=float)[keep]),
+            index=pd.MultiIndex.from_arrays(
+                [samples[keep].astype(str).to_numpy(), labels[keep].astype(str).to_numpy()],
+                names=["sample", "group"],
+            ),
+            columns=expr.columns,
+        )
+        grouped = cpm.groupby(level=["sample", "group"], sort=True)
+        values = np.log2(grouped.mean() + 1.0).where(grouped.count() >= min_cells)
+        return values.dropna(how="all")
+
+    @staticmethod
+    def _limma_cluster_table(
+        pb: pd.DataFrame, comparisons: list[tuple[str, str | None]], *, min_samples: int
+    ) -> pd.DataFrame:
+        """limma ``~ 0 + cluster + sample`` on pseudobulks; one row per (comparison, miRNA).
+
+        Reference ``None`` = average of the other clusters; ``"_next_"`` = the other
+        cluster with the highest mean CPM for that miRNA.
+        """
+        groups = pb.index.get_level_values("group").astype(str)
+        samples = pb.index.get_level_values("sample").astype(str)
+        clusters = sorted(groups.unique(), key=str)
+        sample_levels = sorted(samples.unique(), key=str)
+        n_c = len(clusters)
+        col = {c: i for i, c in enumerate(clusters)}
+        X = np.zeros((len(pb), n_c + len(sample_levels) - 1))
+        X[np.arange(len(pb)), [col[g] for g in groups]] = 1.0
+        for i, s in enumerate(sample_levels[1:]):
+            X[np.asarray(samples == s), n_c + i] = 1.0
+        Y = pb.to_numpy(dtype=float).T
+        fit = _LimmaFit(Y, X)
+
+        rows: list[dict] = []
+        for j, mir in enumerate(pb.columns):
+            obs = fit.observed[j]
+            n_obs = {c: int((obs & np.asarray(groups == c)).sum()) for c in clusters}
+            mean_cpm = {
+                c: float(np.mean(np.exp2(Y[j, obs & np.asarray(groups == c)]) - 1.0))
+                for c in clusters if n_obs[c]
+            }
+            ave = float(np.mean(Y[j, obs])) if obs.any() else float("nan")
+            for g, ref in comparisons:
+                if n_obs.get(g, 0) < min_samples:
+                    continue
+                others = [c for c in mean_cpm if c != g]
+                if not others:
+                    continue
+                if ref == "_next_":
+                    ref = max(others, key=mean_cpm.get)
+                c = np.zeros(X.shape[1])
+                c[col[g]] = 1.0
+                if ref is None:
+                    c[[col[o] for o in others]] = -1.0 / len(others)
+                    n_ref = sum(n_obs[o] for o in others)
+                    ref_cpm = float(np.mean([mean_cpm[o] for o in others]))
+                else:
+                    if ref not in mean_cpm:
+                        continue
+                    c[col[ref]] = -1.0
+                    n_ref = n_obs[ref]
+                    ref_cpm = mean_cpm[ref]
+                if n_ref < min_samples:
+                    continue
+                est, t, p = fit.contrast(j, c)
+                rows.append({
+                    "mirna": mir,
+                    "group": g,
+                    "reference": "_rest_" if ref is None else ref,
+                    "log2fc": est,
+                    "ave_expr": ave,
+                    "t": t,
+                    "pval": p,
+                    "mean_cpm_group": mean_cpm[g],
+                    "mean_cpm_reference": ref_cpm,
+                    "n_samples_group": n_obs[g],
+                    "n_samples_reference": n_ref,
+                    "test_level": "pseudobulk_limma",
+                })
+        return pd.DataFrame(rows)
+
+    def _limma_conditions(
+        self,
+        adata,
+        expr: pd.DataFrame,
+        labels: pd.Series,
+        uniq: list[str],
+        sample_col: str,
+        condition_col: str,
+        condition_reference: str | None,
         *,
-        use_ttest: bool,
         min_cells: int,
         min_samples: int,
-    ) -> tuple[float, str, int]:
-        """P-value with samples as observations; returns (pval, design, n_samples)."""
-        from scipy import stats
+        adjust: str,
+    ) -> pd.DataFrame:
+        """Per cluster: limma ``~ 0 + condition`` over that cluster's sample pseudobulks."""
+        if condition_col not in adata.obs.columns:
+            raise KeyError(f"condition_col {condition_col!r} not in adata.obs")
+        pairs = pd.DataFrame({
+            "sample": adata.obs[sample_col].astype(str).to_numpy(),
+            "condition": adata.obs[condition_col].to_numpy(),
+        }).dropna().drop_duplicates()
+        pairs["condition"] = pairs["condition"].astype(str)
+        mixed = pairs["sample"][pairs["sample"].duplicated()].unique()
+        if len(mixed):
+            raise ValueError(
+                f"{condition_col!r} must be constant within each sample; differs in {list(mixed[:5])}"
+            )
+        cond_of = dict(zip(pairs["sample"], pairs["condition"]))
+        levels_all = sorted(set(cond_of.values()), key=str)
+        if condition_reference is not None and str(condition_reference) not in levels_all:
+            raise ValueError(f"condition_reference {condition_reference!r} not in {levels_all}")
 
-        def per_sample(sel: np.ndarray) -> dict[str, float]:
-            vals: dict[str, float] = {}
-            for s in np.unique(samples[sel]):
-                x = y[sel & (samples == s)]
-                if len(x) >= min_cells:
-                    vals[str(s)] = float(np.log2(_log2cpm1_to_cpm(x).mean() + 1.0))
-            return vals
-
-        side_g = per_sample(sel_g)
-        side_r = per_sample(sel_r)
-        both = sorted(set(side_g) & set(side_r))
-        if len(both) >= min_samples:
-            a = np.array([side_g[s] for s in both])
-            b = np.array([side_r[s] for s in both])
-            if np.allclose(a, b):
-                return 1.0, "paired", len(both)
-            if use_ttest:
-                _, p = stats.ttest_rel(a, b)
+        pb = self._pseudobulk_predictions(adata, expr, labels, sample_col, min_cells)
+        rows: list[dict] = []
+        for cluster in uniq:
+            sub = pb[pb.index.get_level_values("group") == cluster]
+            cond = np.array([cond_of.get(s) for s in sub.index.get_level_values("sample")], dtype=object)
+            sub, cond = sub[pd.notna(cond)], cond[pd.notna(cond)]
+            levels = sorted(set(cond), key=str)
+            if len(levels) < 2:
+                continue
+            if condition_reference is not None:
+                comps = [(lv, str(condition_reference)) for lv in levels if lv != str(condition_reference)]
+            elif len(levels) == 2:
+                comps = [(levels[1], levels[0])]
             else:
-                _, p = stats.wilcoxon(a, b)
-            return float(p), "paired", len(both)
+                comps = [(lv, None) for lv in levels]
+            col = {lv: i for i, lv in enumerate(levels)}
+            X = np.zeros((len(sub), len(levels)))
+            X[np.arange(len(sub)), [col[c] for c in cond]] = 1.0
+            Y = sub.to_numpy(dtype=float).T
+            fit = _LimmaFit(Y, X)
+            for j, mir in enumerate(sub.columns):
+                obs = fit.observed[j]
+                n_obs = {lv: int((obs & (cond == lv)).sum()) for lv in levels}
+                mean_cpm = {
+                    lv: float(np.mean(np.exp2(Y[j, obs & (cond == lv)]) - 1.0))
+                    for lv in levels if n_obs[lv]
+                }
+                for lv, ref in comps:
+                    others = [o for o in levels if o != lv] if ref is None else [ref]
+                    others = [o for o in others if o in mean_cpm]
+                    if n_obs[lv] < min_samples or not others:
+                        continue
+                    n_ref = sum(n_obs[o] for o in others)
+                    if n_ref < min_samples:
+                        continue
+                    c = np.zeros(len(levels))
+                    c[col[lv]] = 1.0
+                    c[[col[o] for o in others]] = -1.0 / len(others)
+                    est, t, p = fit.contrast(j, c)
+                    rows.append({
+                        "mirna": mir,
+                        "group": cluster,
+                        "condition": lv,
+                        "reference": "_rest_" if ref is None else ref,
+                        "log2fc": est,
+                        "ave_expr": float(np.mean(Y[j, obs])),
+                        "t": t,
+                        "pval": p,
+                        "mean_cpm_condition": mean_cpm[lv],
+                        "mean_cpm_reference": float(np.mean([mean_cpm[o] for o in others])),
+                        "n_samples_condition": n_obs[lv],
+                        "n_samples_reference": n_ref,
+                        "test_level": "pseudobulk_limma",
+                    })
+        out = pd.DataFrame(rows)
+        return self._adjust_and_sort(
+            out, ["group", "condition", "reference"], adjust, ["group", "condition", "pval_adj"]
+        )
 
-        if len(side_g) >= min_samples and len(side_r) >= min_samples:
-            a = np.array(list(side_g.values()))
-            b = np.array(list(side_r.values()))
-            if use_ttest:
-                _, p = stats.ttest_ind(a, b, equal_var=False)
-            else:
-                _, p = stats.mannwhitneyu(a, b, alternative="two-sided")
-            return float(p), "unpaired", len(side_g) + len(side_r)
-
-        return float("nan"), "insufficient", len(set(side_g) | set(side_r))
+    @staticmethod
+    def _adjust_and_sort(out: pd.DataFrame, family: list[str], adjust: str, order: list[str]) -> pd.DataFrame:
+        """BH within each comparison family, then sort (NaN p-values last)."""
+        if adjust not in ("fdr_bh", "none"):
+            raise ValueError("adjust must be 'fdr_bh' or 'none'")
+        if out.empty:
+            return out
+        if adjust == "fdr_bh":
+            out["pval_adj"] = np.nan
+            for _, idx in out.groupby(family).groups.items():
+                out.loc[idx, "pval_adj"] = _benjamini_hochberg(out.loc[idx, "pval"].to_numpy())
+        else:
+            out["pval_adj"] = out["pval"]
+        first = [c for c in out.columns if c != "pval_adj"]
+        cols = first[: first.index("pval") + 1] + ["pval_adj"] + first[first.index("pval") + 1:]
+        out = out[cols].sort_values(order, na_position="last", kind="mergesort")
+        return out.reset_index(drop=True)
 
     # ------------------------------------------------------------------
     # Core inference orchestration
@@ -962,9 +1517,9 @@ class miRPredictor:
             n_run = len(runnable)
             n_skip = len(skipped)
             if self._robustness_version >= 4:
-                skip_reason = "blocked by exceeding importance budget (missing features))"
+                skip_reason = "blocked by robustness v4 (importance budget / missing weights)"
             elif self._robustness_uses_fraction_gate():
-                skip_reason = "exceed SC feature dropout tolerance"
+                skip_reason = "exceed SC feature dropout tolerance (robustness_config)"
             else:
                 skip_reason = "require minimal robustness features missing from the input data"
             print(f"Predicting {n_run}/{n_req} miRNAs; {n_skip}/{n_req} {skip_reason}")
@@ -988,6 +1543,7 @@ class miRPredictor:
             for mir in runnable:
                 cohort = str(self._target_info[mir]["assigned_cohort"])
                 by_cohort.setdefault(cohort, []).append(mir)
+            self._report_small_groups(celltypes, list(by_cohort))
 
             pbar = tqdm(total=len(runnable), desc="Predicting miRNAs", unit="mir")
             try:
@@ -1825,7 +2381,6 @@ class miRPredictor:
         if log:
             return np.log2(tpm + 1)
         return tpm
- 
 
     def _predict_stack(
         self,
@@ -1940,23 +2495,90 @@ class miRPredictor:
         self,
         data: pd.DataFrame,
         celltype_col: str | None = None,
-    ) -> tuple[pd.DataFrame, pd.Series]:
+        sample_col: str | None = None,
+        *,
+        n_hvg: int = 2000,
+        n_pca: int = 30,
+    ) -> tuple[pd.DataFrame, pd.Series, pd.Series | None]:
+        """(cells × genes counts, cluster labels, sample labels or None)."""
         df = data.copy(deep=True)
+        samples = None
+        if sample_col is not None:
+            samples = self._resolve_samples(df, sample_col)
+            df = df.drop(columns=[sample_col])
         col = celltype_col or self._find_celltype_column(df.columns)
-        if col is None:
-            raise ValueError(
-                "No CellType / cell_type / clusters column found. "
-                "CSV input must include a cell-type or cluster annotation for "
-                "KNN pseudobulk cohorts (K2–K10)."
-            )
-        if col in df.columns:
+        if col is not None and col not in df.columns:
+            raise ValueError(f"Column '{col}' not found in input.")
+        if col is not None:
             celltypes = df[col].copy()
             expression = df.drop(columns=[col])
-            barcodes = expression.index.astype(str)
-            celltypes.index = barcodes
+            celltypes.index = expression.index.astype(str)
             celltypes.name = col
-            return expression, celltypes
-        raise ValueError(f"Column '{col}' not found in input.")
+            return expression, celltypes, samples
+        cells_x_genes = df if self._detect_gene_axis(df) == "columns" else df.T
+        counts = cells_x_genes.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        celltypes = self._auto_cluster(
+            counts.index.astype(str), counts=counts.to_numpy(dtype=np.float32),
+            n_hvg=n_hvg, n_pca=n_pca,
+        )
+        return df, celltypes, samples
+
+    def _auto_cluster(
+        self,
+        obs_names,
+        *,
+        counts=None,
+        embedding: np.ndarray | None = None,
+        embedding_name: str = "computed_pca",
+        n_hvg: int = 2000,
+        n_pca: int = 30,
+    ) -> pd.Series:
+        """Leiden clusters (resolution ``AUTO_CLUSTER_RESOLUTION``) when no cluster column exists.
+
+        ``embedding`` (cells × dims) is used as is; otherwise ``counts`` (cells × genes)
+        go through normalize_total → log1p → HVG → PCA.
+        """
+        try:
+            import anndata as ad
+            import scanpy as sc
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError(
+                "No cell-type / cluster column found and scanpy (with leidenalg) is not "
+                "installed for automatic clustering. Pass groupby=<obs column> or install "
+                "scanpy + leidenalg."
+            ) from exc
+
+        obs = pd.DataFrame(index=pd.Index(np.asarray(obs_names).astype(str)))
+        if embedding is not None:
+            tmp = ad.AnnData(obs=obs)
+            tmp.obsm["X_rep"] = np.asarray(embedding, dtype=np.float32)
+        else:
+            import scipy.sparse as sp
+
+            x = sp.csr_matrix(counts, dtype=np.float32)
+            tmp = ad.AnnData(X=x, obs=obs)
+            sc.pp.normalize_total(tmp, target_sum=1e4)
+            sc.pp.log1p(tmp)
+            sc.pp.highly_variable_genes(tmp, n_top_genes=min(n_hvg, tmp.n_vars), subset=True)
+            n_comps = max(1, min(n_pca, tmp.n_vars - 1, tmp.n_obs - 1))
+            sc.pp.pca(tmp, n_comps=n_comps, random_state=0)
+            tmp.obsm["X_rep"] = tmp.obsm["X_pca"]
+        sc.pp.neighbors(tmp, use_rep="X_rep", random_state=0)
+        try:
+            sc.tl.leiden(tmp, resolution=AUTO_CLUSTER_RESOLUTION, key_added="leiden",
+                         flavor="igraph", n_iterations=2, directed=False, random_state=0)
+        except TypeError:  # scanpy < 1.10 has no ``flavor``
+            sc.tl.leiden(tmp, resolution=AUTO_CLUSTER_RESOLUTION, key_added="leiden",
+                         random_state=0)
+        labels = tmp.obs["leiden"].astype(str)
+        labels.name = AUTO_CLUSTER_KEY
+        labels.attrs["embedding"] = embedding_name
+        print(
+            f"No cell-type / cluster column found: Leiden (resolution "
+            f"{AUTO_CLUSTER_RESOLUTION}) on {embedding_name} -> {labels.nunique()} clusters"
+            f" (stored as {AUTO_CLUSTER_KEY!r})."
+        )
+        return labels
 
     @staticmethod
     def _find_celltype_column(columns) -> str | None:
@@ -1981,6 +2603,8 @@ class miRPredictor:
         groupby: str | None = None,
         embedding_key: str | bool | None = None,
         embedding_dims: int | None = None,
+        n_hvg: int = 2000,
+        n_pca: int = 30,
     ):
         """Return (cells×genes counts DF, celltype Series, embedding DataFrame or None)."""
         counts_matrix, gene_labels, source = self._resolve_adata_counts(adata)
@@ -1993,7 +2617,7 @@ class miRPredictor:
         if expression.columns.duplicated().any():
             expression = expression.T.groupby(level=0).sum().T
 
-        celltypes = self._resolve_adata_clusters(adata, groupby=groupby)
+        celltypes = self._resolve_adata_clusters(adata, groupby=groupby, n_hvg=n_hvg, n_pca=n_pca)
         pca_coords = self._resolve_adata_pca(
             adata, embedding_key=embedding_key, embedding_dims=embedding_dims
         )
@@ -2026,7 +2650,9 @@ class miRPredictor:
             return np.asarray(adata.raw.var_names).astype(str)
         return np.asarray(adata.var_names).astype(str)
 
-    def _resolve_adata_clusters(self, adata, groupby: str | None = None) -> pd.Series:
+    def _resolve_adata_clusters(
+        self, adata, groupby: str | None = None, *, n_hvg: int = 2000, n_pca: int = 30
+    ) -> pd.Series:
         cols = list(adata.obs.columns)
         if groupby is not None:
             if groupby not in cols:
@@ -2058,11 +2684,19 @@ class miRPredictor:
                 s.index = np.asarray(adata.obs_names).astype(str)
                 s.name = name
                 return s
-        raise ValueError(
-            "No cell-type / cluster annotation found in adata.obs. "
-            "Expected one of CellType / celltype / cell_type, or clusters. "
-            "Please run clustering (and preferably cell-type annotation) first."
-        )
+        if AUTO_CLUSTER_KEY in cols:
+            s = adata.obs[AUTO_CLUSTER_KEY].astype(str)
+            s.index = np.asarray(adata.obs_names).astype(str)
+            s.name = AUTO_CLUSTER_KEY
+            return s
+        obsm = getattr(adata, "obsm", {})
+        key = next((k for k in _INTEGRATED_CANDIDATES if k in obsm), None)
+        if key is not None:
+            return self._auto_cluster(
+                adata.obs_names, embedding=np.asarray(obsm[key]), embedding_name=key
+            )
+        counts, _, _ = self._resolve_adata_counts(adata)
+        return self._auto_cluster(adata.obs_names, counts=counts, n_hvg=n_hvg, n_pca=n_pca)
 
     def _resolve_adata_pca(
         self,
@@ -2070,7 +2704,7 @@ class miRPredictor:
         embedding_key: str | bool | None = None,
         embedding_dims: int | None = None,
     ) -> pd.DataFrame | None:
-        """Embedding used for within-cluster KNN; ``None`` means compute PCA from counts."""
+        """Embedding used for within-group KNN; ``None`` means compute PCA per group from counts."""
         if embedding_key is False:
             return None
         obsm = getattr(adata, "obsm", {})
@@ -2085,12 +2719,11 @@ class miRPredictor:
         else:
             key = next((k for k in _PCA_CANDIDATES if k in obsm), None)
             if key is None:
-                raise ValueError(
-                    "PCA coordinates not found in adata.obsm "
-                    f"(looked for {list(_PCA_CANDIDATES)}; available: {available}). "
-                    "Pass embedding_key='<obsm key>' or embedding_key=False to "
-                    "compute PCA from counts."
+                print(
+                    f"No {' / '.join(_PCA_CANDIDATES)} in adata.obsm: computing HVG + PCA "
+                    "per sample × cluster group from counts."
                 )
+                return None
 
         arr = np.asarray(obsm[key], dtype=np.float32)
         if arr.ndim != 2:

@@ -36,25 +36,37 @@ mp.get_mirs()
 mp.get_features()
 mp.get_metrics(["hsa-let-7b-5p"])
 
-pred_df = mp.predict_csv("counts.csv", groupby='CellType')   # DataFrame: cells × miRNAs and cluster annotation column
+
 adata = sc.read_h5ad("data.h5ad") 
-adata = mp.predict(adata,                          # AnnData with miRNA columns in .obs
-                  groupby = 'CellType',            # Cluster annotation
-                  embedding_key = 'X_pca_harmony', # Recommended using corrected PCA embeddings for integrated data. UMAP embedings also possible but not recommended
-                  embedding_dims=30)         
+adata = mp.predict(adata,                                   # AnnData with miRNA columns in .obs
+                  groupby = 'CellType',                     # Cell type or cluster annotation used for pseudobulk aggregation and kNN
+                  sample_col = 'sample_id',                 # Sample annotation column (required for integrated data; default: None)
+                  embedding_key = 'X_pca',                  # Recommended using PCA embeddings, others not recommended (UMAP etc)
+                  embedding_dims=30)                        # Number of embedding dimensions to use
 
-de = mp.differential_expression(adata, # de analysis
+# Alternatively, load data from a CSV file:
+pred_df = mp.predict_csv("counts.csv", 
+                        sample_col = 'sample_id',           # Column containing sample annotations
+                        groupby='CellType')                 # Column containing cell type annotations
+
+
+# Differential expression analysis:
+# Limma-based DE on pseudobulk profiles for integrated data;
+# cell-level DE for individual (non-integrated) samples.
+de = mp.differential_expression(adata, 
                                  groupby="CellType",       
-                                 method="wilcoxon",        
+                                 # method="wilcoxon",       # Wilcoxon test (default for cell-level DE)
+                                 sample_col = 'sample_id',  # Sample annotation column for integrated data (default: None) 
                                  reference=None,            
-                                 # reference="Malignant cells",   # possible to use reference cluster 
-                                 mirnas=None, # all 
-                                 min_cells=3,
-                                 adjust="fdr_bh",
+                                 # reference="Malignant cells",   # Optionally specify a reference cell type or cluster
+                                 mirnas=None,               # Use all available miRNAs (default: None)
+                                 min_cells=10,              # Minimum number of cells per group (default: 10)
+                                 adjust="fdr_bh",           # Multiple testing correction method (default: "fdr_bh")
                               )
-
-mk = predictor.find_markers(adata,                 # Specific markers 
-                           groupby="CellType") 
+# Specific markers 
+mk = predictor.find_markers(adata,         
+                           sample_col = 'sample_id',        # Sample annotation column for integrated data (default: None)
+                           groupby="CellType")              # Cell type or cluster annotation
 
 # also: adata.obsm['X_mirna'], adata.uns['mirna_prediction']
 ```

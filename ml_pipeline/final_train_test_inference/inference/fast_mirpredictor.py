@@ -16,7 +16,7 @@ Usage (put this file next to ``mirpredictor.py``)::
 
     from fast_mirpredictor import FastMiRPredictor
     mp = FastMiRPredictor(device="cuda")
-    adata = mp.predict(adata, groupby="CellType", embedding_key="X_pca_harmony")
+    adata = mp.predict(adata, groupby="CellType", sample_col="sample")
     print(mp.last_timings)          # seconds per stage
 
 ``predict_csv`` and every other method are inherited unchanged.
@@ -85,10 +85,105 @@ def _resolve_torch_device(device: str):
     return torch.device(dev)
 
 
+class _ParallelQuantile:
+    """``QuantileTransformer.transform`` with the per-feature loop spread over threads.
+
+    Every column still goes through sklearn's own ``_transform_col`` (np.interp and
+    the ufuncs release the GIL), so the output is bit-identical to ``qt.transform``.
+    """
+
+    def __init__(self, qt, n_threads: int, block: int = 64) -> None:
+        self.qt = qt
+        self.n_threads = int(n_threads)
+        self.block = int(block)
+
+    def transform(self, x):
+        qt = self.qt
+        try:
+            X = qt._check_inputs(x, in_fit=False, copy=qt.copy)
+            if sp.issparse(X) or self.n_threads <= 1:
+                return qt._transform(X, inverse=False)
+            q = qt.quantiles_
+
+            def run(a, b):
+                for i in range(a, b):
+                    X[:, i] = qt._transform_col(X[:, i], q[:, i], False)
+
+            n = X.shape[1]
+            spans = [(a, min(a + self.block, n)) for a in range(0, n, self.block)]
+            with ThreadPoolExecutor(max_workers=self.n_threads) as pool:
+                for f in [pool.submit(run, a, b) for a, b in spans]:
+                    f.result()
+            return X
+        except (AttributeError, TypeError):  # other sklearn version / transformer type
+            return qt.transform(x)
+
+
+def _parallel_quantile(qt, n_threads: int):
+    from sklearn.preprocessing import QuantileTransformer
+
+    return _ParallelQuantile(qt, n_threads) if type(qt) is QuantileTransformer else qt
+
+
+class _TorchKNN:
+    """Exact euclidean k-NN against a fixed reference via one GEMM per query block.
+
+    Candidates come from float32 distances on ``device``; rows whose k-th and (k+1)-th
+    distances are within the float32 error bound are re-ranked in float64 on the CPU,
+    so the neighbour sets are those of the exact distances (ties -> lower index).
+    """
+
+    def __init__(self, xr: np.ndarray, k: int, device, block: int = 2048) -> None:
+        import torch
+
+        self.k = int(k)
+        self.block = int(block)
+        self.device = device
+        self.xr64 = np.asarray(xr, dtype=np.float64)
+        self.rn64 = np.einsum("ij,ij->i", self.xr64, self.xr64)
+        self.R = torch.as_tensor(np.ascontiguousarray(xr, dtype=np.float32), device=device)
+        self.rn = (self.R * self.R).sum(1)
+
+    def _exact(self, q: np.ndarray) -> np.ndarray:
+        q64 = np.asarray(q, dtype=np.float64)
+        d = self.rn64[None, :] - 2.0 * (q64 @ self.xr64.T) + np.einsum("ij,ij->i", q64, q64)[:, None]
+        cols = np.broadcast_to(np.arange(d.shape[1]), d.shape)
+        order = np.lexsort((cols, d), axis=1)
+        return order[:, : self.k]
+
+    def kneighbors(self, q: np.ndarray) -> np.ndarray:
+        import torch
+
+        n_ref = self.R.shape[0]
+        k = self.k
+        m = min(k + 1, n_ref)
+        out = np.empty((q.shape[0], k), dtype=np.int64)
+        for s in range(0, q.shape[0], self.block):
+            qb = np.ascontiguousarray(q[s:s + self.block], dtype=np.float32)
+            with torch.inference_mode():
+                Q = torch.as_tensor(qb, device=self.device)
+                qn = (Q * Q).sum(1, keepdim=True)
+                d = qn + self.rn[None, :] - 2.0 * (Q @ self.R.T)
+                val, idx = torch.topk(d, m, dim=1, largest=False, sorted=True)
+                scale = (qn + self.rn.max()).squeeze(1)
+            val = val.cpu().numpy().astype(np.float64)
+            idx = idx.cpu().numpy()
+            res = idx[:, :k].copy()
+            # float32 GEMM error is O(eps32 * (|q|^2 + |r|^2)); 1e-4 leaves a wide margin
+            tol = 1e-4 * scale.cpu().numpy().astype(np.float64)
+            amb = np.ones(len(qb), dtype=bool) if m <= k else (val[:, k] - val[:, k - 1] <= tol)
+            gap_inside = np.diff(val[:, :k], axis=1) <= tol[:, None]
+            amb |= gap_inside.any(axis=1)
+            if amb.any():
+                res[amb] = self._exact(qb[amb])
+            out[s:s + len(qb)] = res
+        return out
+
+
 class _TabPackRunner:
     """Same maths as ``shared.tabpack_trainer.predict_tabpack``, built once."""
 
-    def __init__(self, model_dir: Path) -> None:
+    def __init__(self, model_dir: Path, n_threads: int = 1) -> None:
         import torch
         from shared.tabpack_trainer import (
             INFERENCE_BUNDLE,
@@ -120,6 +215,10 @@ class _TabPackRunner:
             k: bundle.get(k)
             for k in ("bin_extractor", "num_preprocessor", "n_num_features", "cat_cardinalities")
         }
+        num_pp = self.tbundle.get("num_preprocessor")
+        if num_pp is not None and num_pp.get("normalizer") is not None:
+            self.tbundle["num_preprocessor"] = {
+                **num_pp, "normalizer": _parallel_quantile(num_pp["normalizer"], n_threads)}
         del bundle
 
     def predict(self, x: np.ndarray, device, batch_size: int, offload: bool) -> np.ndarray:
@@ -160,8 +259,9 @@ def _tabm_bundle_cls():
 
 
 class _TabMRunner:
-    def __init__(self, model_dir: Path) -> None:
+    def __init__(self, model_dir: Path, n_threads: int = 1) -> None:
         self.bundle = _tabm_bundle_cls().load(Path(model_dir), device="cpu")
+        self.bundle.preprocessing = _parallel_quantile(self.bundle.preprocessing, n_threads)
 
     def predict(self, x: np.ndarray, device, batch_size: int, offload: bool) -> np.ndarray:
         b = self.bundle
@@ -177,7 +277,7 @@ class _TabMRunner:
 
 
 class _XGBRunner:
-    def __init__(self, model_dir: Path) -> None:
+    def __init__(self, model_dir: Path, n_threads: int = 1) -> None:
         self.model = _sp._model_trainers.load_artifact("xgb_optuna", model_dir.name)
 
     def predict(self, x: np.ndarray, device, batch_size: int, offload: bool) -> np.ndarray:
@@ -191,8 +291,9 @@ class _ModelBank:
     """Per-miRNA stack (fit + three base models) with RAM cache and prefetch."""
 
     def __init__(self, weights_dir: Path, device: str, *, cache: bool, keep_on_device: bool,
-                 batch_size: int, prefetch: bool, timer_ref) -> None:
+                 batch_size: int, prefetch: bool, timer_ref, n_threads: int = 1) -> None:
         self.weights_dir = Path(weights_dir)
+        self.n_threads = int(n_threads)
         self._device_str = str(device)
         self._device = None
         self.cache = cache
@@ -220,7 +321,7 @@ class _ModelBank:
         fit = _sp.fit_from_dict(json.loads((self.weights_dir / f"{mirna}.json").read_text(encoding="utf-8")))
         runners = {}
         for m in self._needed_models(fit):
-            runners[m] = _RUNNERS[m](Path(_sp._model_trainers.model_dir(m, mirna)))
+            runners[m] = _RUNNERS[m](Path(_sp._model_trainers.model_dir(m, mirna)), self.n_threads)
         entry = {"fit": fit, "runners": runners}
         self._timer_ref().add("model_load", time.perf_counter() - t0)
         return entry
@@ -295,8 +396,11 @@ class FastMiRPredictor(miRPredictor):
 
     def __init__(self, *args, cache_models: bool = True, keep_models_on_device: bool = False,
                  batch_size: int = 8192, prefetch: bool = True, chunk_cells: int = 2048,
-                 n_threads: int | None = None, **kwargs) -> None:
+                 n_threads: int | None = None, knn_backend: str = "torch", **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        if knn_backend not in ("torch", "sklearn"):
+            raise ValueError("knn_backend must be 'torch' or 'sklearn'")
+        self._knn_backend = knn_backend
         self._cache_models = bool(cache_models)
         self._keep_on_device = bool(keep_models_on_device)
         self._batch_size = int(batch_size)
@@ -382,7 +486,7 @@ class FastMiRPredictor(miRPredictor):
             self._bank = _ModelBank(
                 base._weights_dir, self._device, cache=self._cache_models,
                 keep_on_device=self._keep_on_device, batch_size=self._batch_size,
-                prefetch=self._prefetch, timer_ref=lambda: self._timer,
+                prefetch=self._prefetch, timer_ref=lambda: self._timer, n_threads=self._n_threads,
             )
         return self._bank
 
@@ -393,7 +497,8 @@ class FastMiRPredictor(miRPredictor):
     # ------------------------------------------------------------- public API
     def predict(self, adata, mirnas=None, mapping_path=None, knn_ref_path=None, knn_k=5,
                 show_missing_report=False, inplace: bool = False, *, groupby=None,
-                embedding_key=None, embedding_dims=None, n_hvg: int = 2000, n_pca: int = 30):
+                sample_col=None, embedding_key=None, embedding_dims=None, n_hvg: int = 2000,
+                n_pca: int = 30):
         self._timer = T = _Timer()
         t_all = time.perf_counter()
         with T("extract"):
@@ -403,21 +508,22 @@ class FastMiRPredictor(miRPredictor):
             return super().predict(adata, mirnas=mirnas, mapping_path=mapping_path,
                                    knn_ref_path=knn_ref_path, knn_k=knn_k,
                                    show_missing_report=show_missing_report, inplace=inplace,
-                                   groupby=groupby, embedding_key=embedding_key,
-                                   embedding_dims=embedding_dims, n_hvg=n_hvg, n_pca=n_pca)
+                                   groupby=groupby, sample_col=sample_col,
+                                   embedding_key=embedding_key, embedding_dims=embedding_dims,
+                                   n_hvg=n_hvg, n_pca=n_pca)
         with T("extract"):
-            celltypes = self._resolve_adata_clusters(adata, groupby=groupby)
+            celltypes = self._resolve_adata_clusters(adata, groupby=groupby, n_hvg=n_hvg,
+                                                     n_pca=n_pca)
+            samples = self._resolve_samples(adata.obs, sample_col)
             pca_coords = self._resolve_adata_pca(adata, embedding_key=embedding_key,
                                                  embedding_dims=embedding_dims)
-        pred = self._fast_full_inference(ext, celltypes, pca_coords, mirnas=mirnas,
+        pred = self._fast_full_inference(ext, self._neighbourhood_groups(celltypes, samples),
+                                         pca_coords, mirnas=mirnas,
                                          knn_ref_path=knn_ref_path, knn_k=knn_k, n_hvg=n_hvg,
                                          n_pca=n_pca, show_missing_report=show_missing_report)
         with T("attach_to_adata"):
             out = self._attach_predictions_to_adata(adata, pred, inplace=inplace)
-            out.uns["mirna_prediction"]["groupby"] = str(celltypes.name)
-            out.uns["mirna_prediction"]["embedding_key"] = (
-                str(pca_coords.attrs.get("obsm_key")) if pca_coords is not None else "computed_pca"
-            )
+            self._record_prediction_layout(out, celltypes, sample_col, pca_coords)
         T.add("TOTAL", time.perf_counter() - t_all)
         self.last_timings = T.as_series()
         if self.log:
@@ -515,11 +621,15 @@ class FastMiRPredictor(miRPredictor):
         key = (str(self._knn_ref_path), k)
         if self._fast_ref is not None and self._fast_ref["key"] == key:
             return self._fast_ref
-        from sklearn.neighbors import NearestNeighbors
-
         xr = ref_df[list(self.standard_mrna)].to_numpy(dtype=np.float32)
-        nn = NearestNeighbors(n_neighbors=k, metric="euclidean", n_jobs=-1).fit(xr)
-        _, ind = nn.kneighbors(xr)
+        if self._knn_backend == "sklearn":
+            from sklearn.neighbors import NearestNeighbors
+
+            sk = NearestNeighbors(n_neighbors=k, metric="euclidean", n_jobs=-1).fit(xr)
+            nn = lambda q: sk.kneighbors(q)[1]  # noqa: E731
+        else:
+            nn = _TorchKNN(xr, k, _resolve_torch_device(self._device)).kneighbors
+        ind = nn(xr)
         filled = xr.copy()
         for s in range(0, len(xr), 256):
             _impute_zeros(filled[s:s + 256], ind[s:s + 256], xr)
@@ -554,7 +664,7 @@ class FastMiRPredictor(miRPredictor):
                     q = np.zeros((e - s, n_std), dtype=np.float32)
                     q[:, self._share_pos] = self._log_tpm_rows(std_counts[s:e])
             with T("k1_knn_search"):
-                _, ind = ref["nn"].kneighbors(q)
+                ind = ref["nn"](q)
             with T("k1_impute"):
                 qn = np.ascontiguousarray(q[:, need_share_std])
                 for t in range(0, len(qn), 256):
@@ -667,6 +777,7 @@ class FastMiRPredictor(miRPredictor):
             by_cohort: dict[str, list[str]] = {}
             for mir in runnable:
                 by_cohort.setdefault(str(self._target_info[mir]["assigned_cohort"]), []).append(mir)
+            self._report_small_groups(celltypes, list(by_cohort))
             order = ["K1"] + [f"K{k}" for k in sorted(ALLOWED_PSEUDOBULK_K)]
             plan = [(c, by_cohort[c]) for c in order if by_cohort.get(c)]
             flat = [m for _, ms in plan for m in ms]
